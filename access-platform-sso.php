@@ -3,7 +3,7 @@
  * Plugin Name: Access Platform SSO
  * Plugin URI: https://github.com/BetterBetterBetter/wp-access-sso
  * Description: Single Sign-On integration with Access Platform (Supabase Auth)
- * Version: 1.4.1
+ * Version: 1.4.2
  * Author: Access Platform Team
  * License: GPL v2 or later
  * Text Domain: access-platform-sso
@@ -15,7 +15,7 @@ if (!defined('ABSPATH')) {
 }
 
 // Define plugin constants
-define('ACCESS_SSO_VERSION', '1.4.1');
+define('ACCESS_SSO_VERSION', '1.4.2');
 define('ACCESS_SSO_PLUGIN_DIR', plugin_dir_path(__FILE__));
 define('ACCESS_SSO_PLUGIN_URL', plugin_dir_url(__FILE__));
 
@@ -78,6 +78,7 @@ class AccessPlatformSSO {
         add_action('admin_post_access_sso_callback', array($this, 'handle_sso_callback'));
         add_action('init', array($this, 'handle_sso_callback'));
         add_action('init', array($this, 'handle_impersonation_exit'));
+        add_action('init', array($this, 'handle_access_waiting'), 20);
         add_action('wp_login', array($this, 'handle_wp_login'), 10, 2);
         add_action('wp_logout', array($this, 'handle_wp_logout'));
         add_action('wp_body_open', array($this, 'render_frontend_impersonation_banner'));
@@ -109,7 +110,8 @@ class AccessPlatformSSO {
             : '';
         $is_auth_request = in_array($action, array('access_sso_start'), true)
             || (isset($_GET['access_sso_callback']) && '1' === (string) wp_unslash($_GET['access_sso_callback']))
-            || (isset($_GET['access_sso_exit_impersonation']) && '1' === (string) wp_unslash($_GET['access_sso_exit_impersonation']));
+            || (isset($_GET['access_sso_exit_impersonation']) && '1' === (string) wp_unslash($_GET['access_sso_exit_impersonation']))
+            || (isset($_GET['access_sso_waiting']) && '1' === (string) wp_unslash($_GET['access_sso_waiting']));
 
         if ($is_auth_request && !defined('DONOTCACHEPAGE')) {
             define('DONOTCACHEPAGE', true);
@@ -433,7 +435,135 @@ class AccessPlatformSSO {
             $this->clear_impersonation_context();
         }
 
+        // A buyer sent straight from Access checkout can arrive before Access has
+        // finished granting their MemberPress membership. Hold them on a short
+        // "setting up your access" page instead of showing "unauthorized".
+        if (!$impersonation_context && $this->should_wait_for_membership($wp_user, empty($state))) {
+            $redirect_url = $this->get_access_waiting_url($redirect_url);
+        }
+
         wp_safe_redirect($redirect_url);
+        exit;
+    }
+
+    const ACCESS_WAIT_MAX_SECONDS = 90;
+    const ACCESS_WAIT_NEW_USER_WINDOW = 900;
+    const ACCESS_WAIT_REFRESH_SECONDS = 4;
+
+    /**
+     * Pure decision: hold a just-signed-in user on the waiting page?
+     * Only brand-new accounts arriving by an Access handoff, on a MemberPress
+     * site, with no membership yet. Everyone else goes straight through.
+     */
+    public static function access_wait_decision($is_access_handoff, $memberpress_available, $is_admin, $registered_at, $now, $has_membership) {
+        if (!$is_access_handoff || !$memberpress_available || $is_admin || $has_membership) {
+            return false;
+        }
+        $registered_at = (int) $registered_at;
+        return $registered_at > 0 && ($now - $registered_at) <= self::ACCESS_WAIT_NEW_USER_WINDOW && $registered_at <= $now + 60;
+    }
+
+    /**
+     * Pure decision for each waiting-page load: 'continue' or 'wait'.
+     */
+    public static function access_waiting_page_decision($logged_in, $has_membership, $started_at, $now) {
+        if (!$logged_in || $has_membership) {
+            return 'continue';
+        }
+        $started_at = (int) $started_at;
+        if ($started_at <= 0 || $started_at > $now + 60 || ($now - $started_at) >= self::ACCESS_WAIT_MAX_SECONDS) {
+            return 'continue';
+        }
+        return 'wait';
+    }
+
+    private function memberpress_available() {
+        return class_exists('MeprUser');
+    }
+
+    private function user_has_active_membership($user_id) {
+        if (!$this->memberpress_available()) {
+            return true;
+        }
+        try {
+            $mepr_user = new MeprUser((int) $user_id);
+            $ids = $mepr_user->active_product_subscriptions('ids', true);
+            return !empty($ids);
+        } catch (\Throwable $e) {
+            // Never trap a user because the check itself failed.
+            return true;
+        }
+    }
+
+    private function should_wait_for_membership($wp_user, $is_access_handoff) {
+        if (!$wp_user || empty($wp_user->ID)) {
+            return false;
+        }
+        $registered_at = !empty($wp_user->user_registered) ? strtotime($wp_user->user_registered . ' UTC') : 0;
+        $decision = self::access_wait_decision(
+            (bool) $is_access_handoff,
+            $this->memberpress_available(),
+            user_can($wp_user, 'manage_options'),
+            $registered_at,
+            time(),
+            $this->user_has_active_membership($wp_user->ID)
+        );
+        return (bool) apply_filters('access_sso_wait_for_membership', $decision, $wp_user);
+    }
+
+    private function get_access_waiting_url($next_url) {
+        return add_query_arg(
+            array(
+                'access_sso_waiting' => '1',
+                'started' => (string) time(),
+                'next' => rawurlencode($this->get_safe_redirect_url($next_url)),
+            ),
+            home_url('/')
+        );
+    }
+
+    public function handle_access_waiting() {
+        if (!isset($_GET['access_sso_waiting']) || '1' !== (string) wp_unslash($_GET['access_sso_waiting'])) {
+            return;
+        }
+
+        $this->send_auth_response_headers();
+        // add_query_arg() stores the pre-encoded value; PHP has already decoded it once.
+        $next = isset($_GET['next']) && is_string($_GET['next']) ? wp_unslash($_GET['next']) : '';
+        $next = $this->get_safe_redirect_url($next);
+        $started = isset($_GET['started']) ? (int) $_GET['started'] : 0;
+        $user_id = get_current_user_id();
+
+        $decision = self::access_waiting_page_decision(
+            $user_id > 0,
+            $user_id > 0 ? $this->user_has_active_membership($user_id) : false,
+            $started,
+            time()
+        );
+
+        if ('continue' === $decision) {
+            wp_safe_redirect($next);
+            exit;
+        }
+
+        $refresh = (int) self::ACCESS_WAIT_REFRESH_SECONDS;
+        status_header(200);
+        header('Content-Type: text/html; charset=utf-8');
+        header('Refresh: ' . $refresh);
+        $title = esc_html__('Setting up your access', 'access-platform-sso');
+        $line = esc_html__('Your purchase went through. We are finishing setting up your access — this page will continue automatically in a few seconds.', 'access-platform-sso');
+        $link = esc_html__('Continue now', 'access-platform-sso');
+        echo '<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="robots" content="noindex,nofollow">'
+            . '<meta name="viewport" content="width=device-width,initial-scale=1">'
+            . '<meta http-equiv="refresh" content="' . $refresh . '">'
+            . '<title>' . $title . '</title>'
+            . '<style>body{font-family:Georgia,serif;background:#faf9f7;color:#2c1810;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}'
+            . '.b{max-width:440px;padding:32px;background:#fff;border:1px solid #e5e2dd;border-radius:8px;text-align:center}'
+            . '.s{width:28px;height:28px;margin:0 auto 16px;border:3px solid #e5e2dd;border-top-color:#8b5a2b;border-radius:50%;animation:r 1s linear infinite}'
+            . '@keyframes r{to{transform:rotate(360deg)}}a{color:#8b5a2b}</style></head><body><div class="b">'
+            . '<div class="s"></div><h1 style="font-size:20px">' . $title . '&hellip;</h1>'
+            . '<p>' . $line . '</p><p><a href="' . esc_url($next) . '">' . $link . '</a></p>'
+            . '</div></body></html>';
         exit;
     }
 

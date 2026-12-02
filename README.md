@@ -341,6 +341,9 @@ This plugin is licensed under GPL v2 or later.
 
 ## Changelog
 
+### Version 1.4.2
+- Buyers sent straight from Access checkout who arrive before their MemberPress membership has been granted now see a short "Setting up your access" page that refreshes every 4 seconds and continues as soon as the membership exists (at most 90 seconds), instead of an unauthorized page. It only applies to accounts created in the last 15 minutes that arrive through an Access sign-in link on a MemberPress site; administrators, browser-initiated logins and established accounts are never held. Override with the `access_sso_wait_for_membership` filter.
+
 ### Version 1.4.1
 - Fixed the MCP membership tools returning no memberships for anyone: the subscriptions query selected a column MemberPress does not have and the error was suppressed. Memberships now include one-time and lifetime purchases, and members report the product IDs they can access right now.
 - Content search is limited to public post types; logs also redact Stripe keys and mask email addresses and honor a custom `WP_DEBUG_LOG` path.
