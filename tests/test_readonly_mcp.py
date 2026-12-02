@@ -11,7 +11,7 @@ class ReadonlyMcpTests(unittest.TestCase):
     def test_plugin_loads_private_mcp_bridge(self):
         self.assertIn("class-readonly-mcp.php", MAIN)
         self.assertIn("AccessSSO_Readonly_MCP::get_instance();", MAIN)
-        self.assertIn("Version: 1.4.1", MAIN)
+        self.assertIn("Version: 1.4.2", MAIN)
 
     def test_endpoint_is_signed_site_bound_and_replay_protected(self):
         self.assertIn("register_rest_route(self::ROUTE_NAMESPACE, self::ROUTE", MCP)
